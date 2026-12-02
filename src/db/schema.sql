@@ -116,3 +116,12 @@ CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_payment_logs_order_id ON payment_logs(order_id);
+
+-- Migrasi idempoten v1.1.0: Profil & akun pelanggan storefront serta relasi pesanan pelanggan
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_address TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_city VARCHAR(120);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS default_postal_code VARCHAR(20);
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);

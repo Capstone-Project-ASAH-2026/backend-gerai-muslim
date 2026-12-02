@@ -329,3 +329,86 @@ export function validateOrderStatusPayload(body = {}) {
 
   return { status, tracking_number: trackingNumber };
 }
+
+/**
+ * Validasi payload registrasi akun pelanggan storefront.
+ */
+export function validateCustomerRegisterPayload(body = {}) {
+  const errors = [];
+
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length < 2) {
+    errors.push({ field: 'name', message: 'Nama lengkap wajib diisi minimal 2 karakter' });
+  } else if (name.length > 120) {
+    errors.push({ field: 'name', message: 'Nama lengkap maksimal 120 karakter' });
+  }
+
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (!email) {
+    errors.push({ field: 'email', message: 'Email wajib diisi' });
+  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.push({ field: 'email', message: 'Format email tidak valid' });
+  }
+
+  const phone = typeof body.phone === 'string' && body.phone.trim() ? body.phone.trim() : null;
+  if (phone && !isValidPhone(phone)) {
+    errors.push({ field: 'phone', message: 'Nomor HP hanya boleh berisi angka yang valid (9-15 digit)' });
+  }
+
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!password || password.length < 6) {
+    errors.push({ field: 'password', message: 'Kata sandi minimal 6 karakter' });
+  } else if (password.length > 72) {
+    errors.push({ field: 'password', message: 'Kata sandi maksimal 72 karakter' });
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data pendaftaran pelanggan tidak valid', 400, errors);
+  }
+
+  return { name, email, phone, password };
+}
+
+/**
+ * Validasi payload pembaruan profil & alamat default pelanggan.
+ */
+export function validateCustomerProfilePayload(body = {}) {
+  const errors = [];
+
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!name || name.length < 2) {
+    errors.push({ field: 'name', message: 'Nama lengkap wajib diisi minimal 2 karakter' });
+  } else if (name.length > 120) {
+    errors.push({ field: 'name', message: 'Nama lengkap maksimal 120 karakter' });
+  }
+
+  const phone = typeof body.phone === 'string' && body.phone.trim() ? body.phone.trim() : null;
+  if (phone && !isValidPhone(phone)) {
+    errors.push({ field: 'phone', message: 'Nomor HP hanya boleh berisi angka yang valid (9-15 digit)' });
+  }
+
+  const defaultAddress =
+    typeof body.default_address === 'string' && body.default_address.trim()
+      ? body.default_address.trim()
+      : null;
+  const defaultCity =
+    typeof body.default_city === 'string' && body.default_city.trim()
+      ? body.default_city.trim().slice(0, 120)
+      : null;
+  const defaultPostalCode =
+    typeof body.default_postal_code === 'string' && body.default_postal_code.trim()
+      ? body.default_postal_code.trim().slice(0, 20)
+      : null;
+
+  if (errors.length > 0) {
+    throw new AppError('Data profil pelanggan tidak valid', 400, errors);
+  }
+
+  return {
+    name,
+    phone,
+    default_address: defaultAddress,
+    default_city: defaultCity,
+    default_postal_code: defaultPostalCode,
+  };
+}

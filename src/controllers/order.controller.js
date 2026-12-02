@@ -86,19 +86,21 @@ export async function createOrder(req, res) {
     const shippingAmount = 0;
     const totalAmount = subtotalAmount + shippingAmount;
     const orderCode = generateOrderCode();
+    const customerUserId = req.user?.role === 'customer' ? req.user.id : null;
 
     const orderInsert = await client.query(
       `INSERT INTO orders (
-         order_code, customer_name, customer_phone, customer_email,
+         order_code, user_id, customer_name, customer_phone, customer_email,
          shipping_address, city, postal_code, subtotal_amount,
          shipping_amount, total_amount, status, payment_status, notes
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'Menunggu pembayaran', 'pending', $11)
-       RETURNING id, order_code, customer_name, customer_phone, customer_email,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Menunggu pembayaran', 'pending', $12)
+       RETURNING id, order_code, user_id, customer_name, customer_phone, customer_email,
                  shipping_address, city, postal_code, subtotal_amount, shipping_amount,
                  total_amount, status, payment_status, tracking_number, notes, created_at`,
       [
         orderCode,
+        customerUserId,
         payload.customer_name,
         payload.customer_phone,
         payload.customer_email,
