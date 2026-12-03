@@ -16,4 +16,5 @@ export const env = {
   ragApiUrl: (process.env.RAG_API_URL || '').trim().replace(/\/+$/, ''),
   ragTimeoutMs: Math.max(2000, Number(process.env.RAG_TIMEOUT_MS) || 15000),
   streamlitDashboardUrl: (process.env.STREAMLIT_DASHBOARD_URL || '').trim(),
+  googleClientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
 };

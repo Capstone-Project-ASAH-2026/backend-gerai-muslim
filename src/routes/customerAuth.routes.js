@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import {
+  authenticateCustomerWithGoogle,
+  getCustomerAuthConfig,
   getCustomerOrders,
   getCustomerProfile,
   loginCustomer,
@@ -10,6 +12,8 @@ import { requireCustomer } from '../middlewares/authMiddleware.js';
 
 const router = Router();
 
+router.get('/config', getCustomerAuthConfig);
+router.post('/google', authenticateCustomerWithGoogle);
 router.post('/register', registerCustomer);
 router.post('/login', loginCustomer);
 router.get('/me', requireCustomer, getCustomerProfile);

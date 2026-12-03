@@ -2,11 +2,15 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query } from '../config/db.js';
 import { env } from '../config/env.js';
+import { isGoogleAuthConfigured, verifyGoogleIdToken } from '../services/googleAuth.service.js';
 import {
   AppError,
   validateCustomerProfilePayload,
   validateCustomerRegisterPayload,
 } from '../utils/validators.js';
+
+const CUSTOMER_SELECT_COLUMNS =
+  'id, name, email, phone, default_address, default_city, default_postal_code, role, auth_provider, avatar_url, created_at';
 
 function signCustomerToken(user) {
   return jwt.sign(
@@ -26,8 +30,24 @@ function serializeCustomer(row) {
     default_city: row.default_city || null,
     default_postal_code: row.default_postal_code || null,
     role: row.role,
+    auth_provider: row.auth_provider || 'local',
+    avatar_url: row.avatar_url || null,
     created_at: row.created_at,
   };
+}
+
+/**
+ * GET /api/auth/config
+ * Mengembalikan konfigurasi autentikasi publik pelanggan (mis. Google Sign-In Client ID).
+ */
+export async function getCustomerAuthConfig(_req, res) {
+  res.status(200).json({
+    status: 'ok',
+    data: {
+      google_enabled: isGoogleAuthConfigured(),
+      google_client_id: env.googleClientId || null,
+    },
+  });
 }
 
 /**
@@ -51,9 +71,9 @@ export async function registerCustomer(req, res) {
   const passwordHash = await bcrypt.hash(payload.password, 10);
 
   const insertRes = await query(
-    `INSERT INTO users (name, email, phone, password_hash, role, is_active)
-     VALUES ($1, $2, $3, $4, 'customer', TRUE)
-     RETURNING id, name, email, phone, default_address, default_city, default_postal_code, role, created_at`,
+    `INSERT INTO users (name, email, phone, password_hash, role, auth_provider, is_active)
+     VALUES ($1, $2, $3, $4, 'customer', 'local', TRUE)
+     RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
     [payload.name, payload.email, payload.phone, passwordHash]
   );
 
@@ -71,28 +91,27 @@ export async function registerCustomer(req, res) {
 }
 
 /**
- * POST /api/auth/login
- * Memverifikasi kredensial akun pelanggan dan mengembalikan JWT Bearer token.
+ * Logika inti verifikasi login email + kata sandi pelanggan (dipisahkan agar mudah diuji unit).
  */
-export async function loginCustomer(req, res) {
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+export async function authenticateCustomerPassword({ email, password }, deps = {}) {
+  const dbQuery = deps.dbQuery || query;
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
 
   const errors = [];
-  if (!email) errors.push({ field: 'email', message: 'Email wajib diisi' });
-  if (!password) errors.push({ field: 'password', message: 'Kata sandi wajib diisi' });
+  if (!normalizedEmail) errors.push({ field: 'email', message: 'Email wajib diisi' });
+  if (!rawPassword) errors.push({ field: 'password', message: 'Kata sandi wajib diisi' });
 
   if (errors.length > 0) {
     throw new AppError('Email dan kata sandi wajib diisi', 400, errors);
   }
 
-  const result = await query(
-    `SELECT id, name, email, phone, default_address, default_city, default_postal_code,
-            password_hash, role, is_active, created_at
+  const result = await dbQuery(
+    `SELECT ${CUSTOMER_SELECT_COLUMNS}, password_hash, is_active
      FROM users
      WHERE LOWER(email) = $1
      LIMIT 1`,
-    [email]
+    [normalizedEmail]
   );
 
   const user = result.rows[0];
@@ -100,7 +119,14 @@ export async function loginCustomer(req, res) {
     throw new AppError('Email atau kata sandi salah', 401);
   }
 
-  const isPasswordMatch = await bcrypt.compare(password, user.password_hash);
+  if (!user.password_hash) {
+    throw new AppError(
+      'Akun ini terdaftar menggunakan Google. Silakan klik tombol "Masuk dengan Google" untuk melanjutkan.',
+      401
+    );
+  }
+
+  const isPasswordMatch = await bcrypt.compare(rawPassword, user.password_hash);
   if (!isPasswordMatch) {
     throw new AppError('Email atau kata sandi salah', 401);
   }
@@ -110,15 +136,147 @@ export async function loginCustomer(req, res) {
   }
 
   const token = signCustomerToken(user);
+  return { token, user: serializeCustomer(user) };
+}
+
+/**
+ * POST /api/auth/login
+ * Memverifikasi kredensial akun pelanggan dan mengembalikan JWT Bearer token.
+ */
+export async function loginCustomer(req, res) {
+  const data = await authenticateCustomerPassword({
+    email: req.body?.email,
+    password: req.body?.password,
+  });
 
   res.status(200).json({
     status: 'ok',
     message: 'Login berhasil',
-    data: {
-      token,
-      user: serializeCustomer(user),
-    },
+    data,
   });
+}
+
+/**
+ * Logika inti Masuk / Daftar dengan Akun Google sesuai mode:
+ * - mode='login': hanya mengizinkan akun customer yang sudah terdaftar; jika belum terdaftar kembalikan 404 GOOGLE_ACCOUNT_NOT_REGISTERED.
+ * - mode='register': membuat akun baru jika belum terdaftar (201) atau langsung masuk jika sudah terdaftar (200).
+ */
+export async function processGoogleAuth({ credential, mode }, deps = {}) {
+  const verifyToken = deps.verifyToken || verifyGoogleIdToken;
+  const dbQuery = deps.dbQuery || query;
+  const normalizedMode = mode === 'register' ? 'register' : 'login';
+
+  const googleProfile = await verifyToken(credential);
+
+  const existingRes = await dbQuery(
+    `SELECT ${CUSTOMER_SELECT_COLUMNS}, google_sub, is_active
+     FROM users
+     WHERE google_sub = $1 OR LOWER(email) = $2
+     LIMIT 1`,
+    [googleProfile.googleSub, googleProfile.email]
+  );
+
+  let user = existingRes.rows[0];
+
+  if (user) {
+    if (!user.is_active) {
+      throw new AppError('Akun Anda sedang tidak aktif. Silakan hubungi admin toko.', 401);
+    }
+    if (user.role !== 'customer') {
+      throw new AppError(
+        'Akun ini bukan akun pelanggan. Silakan gunakan halaman login admin.',
+        403
+      );
+    }
+
+    const needsLinkOrAvatarUpdate =
+      !user.google_sub || (googleProfile.avatarUrl && user.avatar_url !== googleProfile.avatarUrl);
+
+    if (needsLinkOrAvatarUpdate) {
+      const updatedRes = await dbQuery(
+        `UPDATE users
+         SET google_sub = COALESCE(google_sub, $1),
+             avatar_url = COALESCE($2, avatar_url),
+             updated_at = NOW()
+         WHERE id = $3
+         RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
+        [googleProfile.googleSub, googleProfile.avatarUrl, user.id]
+      );
+      if (updatedRes.rows[0]) {
+        user = updatedRes.rows[0];
+      }
+    }
+
+    const token = signCustomerToken(user);
+    return {
+      httpStatus: 200,
+      payload: {
+        status: 'ok',
+        message:
+          normalizedMode === 'register'
+            ? 'Akun Google Anda sudah terdaftar. Anda langsung masuk ke akun Gerai Muslim.'
+            : 'Login dengan Google berhasil.',
+        data: {
+          token,
+          user: serializeCustomer(user),
+          is_new_user: false,
+        },
+      },
+    };
+  }
+
+  if (normalizedMode === 'login') {
+    return {
+      httpStatus: 404,
+      payload: {
+        status: 'error',
+        code: 'GOOGLE_ACCOUNT_NOT_REGISTERED',
+        message: `Akun Google (${googleProfile.email}) belum terdaftar di Gerai Muslim. Silakan daftar terlebih dahulu.`,
+        data: {
+          name: googleProfile.name,
+          email: googleProfile.email,
+        },
+      },
+    };
+  }
+
+  const insertRes = await dbQuery(
+    `INSERT INTO users (
+       name, email, password_hash, role, is_active, google_sub, auth_provider, avatar_url
+     )
+     VALUES ($1, $2, NULL, 'customer', TRUE, $3, 'google', $4)
+     RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
+    [googleProfile.name, googleProfile.email, googleProfile.googleSub, googleProfile.avatarUrl]
+  );
+
+  const createdUser = insertRes.rows[0];
+  const token = signCustomerToken(createdUser);
+
+  return {
+    httpStatus: 201,
+    payload: {
+      status: 'ok',
+      message: 'Pendaftaran dengan Google berhasil. Selamat datang di Gerai Muslim!',
+      data: {
+        token,
+        user: serializeCustomer(createdUser),
+        is_new_user: true,
+      },
+    },
+  };
+}
+
+/**
+ * POST /api/auth/google
+ * Menangani masuk atau daftar pelanggan menggunakan ID Token Google Identity Services.
+ */
+export async function authenticateCustomerWithGoogle(req, res) {
+  const result = await processGoogleAuth({
+    credential: req.body?.credential,
+    mode: req.body?.mode,
+  });
+
+  return res.status(result.httpStatus).json(result.payload);
 }
 
 /**
@@ -127,7 +285,7 @@ export async function loginCustomer(req, res) {
  */
 export async function getCustomerProfile(req, res) {
   const result = await query(
-    `SELECT id, name, email, phone, default_address, default_city, default_postal_code, role, created_at
+    `SELECT ${CUSTOMER_SELECT_COLUMNS}
      FROM users
      WHERE id = $1 AND role = 'customer' AND is_active = TRUE
      LIMIT 1`,
@@ -160,7 +318,7 @@ export async function updateCustomerProfile(req, res) {
          default_postal_code = $5,
          updated_at = NOW()
      WHERE id = $6 AND role = 'customer' AND is_active = TRUE
-     RETURNING id, name, email, phone, default_address, default_city, default_postal_code, role, created_at`,
+     RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
     [
       payload.name,
       payload.phone,
