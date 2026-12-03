@@ -1,5 +1,10 @@
 import { query } from '../config/db.js';
 import { env } from '../config/env.js';
+import {
+  buildOrdersCsv,
+  buildOrdersExcelBuffer,
+  mapAnalyticsRow,
+} from '../services/orderExport.service.js';
 import { triggerRagProductSync } from '../services/ragProxy.service.js';
 import {
   AppError,
@@ -9,14 +14,6 @@ import {
   validateOrderStatusPayload,
   validateProductPayload,
 } from '../utils/validators.js';
-
-function escapeCsvField(value) {
-  const str = value === null || value === undefined ? '' : String(value);
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
 
 /**
  * GET /api/admin/dashboard/summary
@@ -456,6 +453,8 @@ export async function exportOrdersForAnalytics(req, res) {
        o.order_code AS order_id,
        'website' AS channel,
        TO_CHAR(o.created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS order_date,
+       o.customer_name,
+       o.tracking_number,
        oi.product_name_snapshot AS product_name,
        COALESCE(c.name, 'Lainnya') AS category,
        oi.quantity,
@@ -470,28 +469,35 @@ export async function exportOrdersForAnalytics(req, res) {
 
   const format = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'json';
 
+  if (format === 'xlsx' || format === 'excel') {
+    const buffer = await buildOrdersExcelBuffer(result.rows);
+    const todayWib = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="gerai-muslim-laporan-pesanan-${todayWib}.xlsx"`
+    );
+    return res.status(200).send(buffer);
+  }
+
   if (format === 'csv') {
-    const headers = [
-      'order_id',
-      'channel',
-      'order_date',
-      'product_name',
-      'category',
-      'quantity',
-      'gross_amount',
-      'order_status',
-    ];
-    const lines = [
-      headers.join(','),
-      ...result.rows.map((row) => headers.map((h) => escapeCsvField(row[h])).join(',')),
-    ];
+    const csvContent = buildOrdersCsv(result.rows);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="gerai-muslim-website-orders.csv"');
-    return res.status(200).send(lines.join('\n'));
+    return res.status(200).send(csvContent);
   }
 
   return res.status(200).json({
     status: 'ok',
-    data: result.rows,
+    data: result.rows.map(mapAnalyticsRow),
   });
 }
