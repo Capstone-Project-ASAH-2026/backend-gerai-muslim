@@ -1,0 +1,38 @@
+name: Publish GitHub Releases
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Ensure GitHub Release exists for all v* tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for tag in $(git tag -l 'v*' --sort=v:refname); do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "Release $tag sudah ada, lewati."
+            else
+              NOTES=$(git tag -l --format='%(contents)' "$tag" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d')
+              if [ -n "$NOTES" ]; then
+                gh release create "$tag" --title "$tag" --notes "$NOTES" --generate-notes
+              else
+                gh release create "$tag" --title "$tag" --generate-notes
+              fi
+              echo "Release $tag berhasil diterbitkan."
+            fi
+          done
