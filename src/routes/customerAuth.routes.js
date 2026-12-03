@@ -6,6 +6,7 @@ import {
   getCustomerProfile,
   loginCustomer,
   registerCustomer,
+  requestCustomerAccountDeletion,
   updateCustomerProfile,
 } from '../controllers/customerAuth.controller.js';
 import { requireCustomer } from '../middlewares/authMiddleware.js';
@@ -18,6 +19,7 @@ router.post('/register', registerCustomer);
 router.post('/login', loginCustomer);
 router.get('/me', requireCustomer, getCustomerProfile);
 router.put('/me', requireCustomer, updateCustomerProfile);
+router.post('/me/delete-request', requireCustomer, requestCustomerAccountDeletion);
 router.get('/orders', requireCustomer, getCustomerOrders);
 
 export default router;

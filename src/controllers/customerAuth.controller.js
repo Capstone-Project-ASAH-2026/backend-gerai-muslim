@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { query } from '../config/db.js';
 import { env } from '../config/env.js';
+import { ACCOUNT_DELETION_GRACE_DAYS } from '../services/accountDeletion.service.js';
 import { isGoogleAuthConfigured, verifyGoogleIdToken } from '../services/googleAuth.service.js';
 import {
   AppError,
@@ -10,7 +11,7 @@ import {
 } from '../utils/validators.js';
 
 const CUSTOMER_SELECT_COLUMNS =
-  'id, name, email, phone, default_address, default_city, default_postal_code, role, auth_provider, avatar_url, created_at';
+  'id, name, email, phone, default_address, default_city, default_postal_code, role, auth_provider, avatar_url, deletion_requested_at, deletion_scheduled_at, created_at';
 
 function signCustomerToken(user) {
   return jwt.sign(
@@ -32,8 +33,24 @@ function serializeCustomer(row) {
     role: row.role,
     auth_provider: row.auth_provider || 'local',
     avatar_url: row.avatar_url || null,
+    deletion_requested_at: row.deletion_requested_at || null,
+    deletion_scheduled_at: row.deletion_scheduled_at || null,
     created_at: row.created_at,
   };
+}
+
+function isDeletionExpired(user) {
+  if (!user?.deletion_scheduled_at) return false;
+  return new Date(user.deletion_scheduled_at).getTime() <= Date.now();
+}
+
+function isWithinDeletionGrace(user) {
+  if (!user?.deletion_scheduled_at) return false;
+  return new Date(user.deletion_scheduled_at).getTime() > Date.now();
+}
+
+async function deleteExpiredCustomerAccount(dbQuery, userId) {
+  await dbQuery(`DELETE FROM users WHERE id = $1 AND role = 'customer'`, [userId]);
 }
 
 /**
@@ -58,14 +75,25 @@ export async function registerCustomer(req, res) {
   const payload = validateCustomerRegisterPayload(req.body);
 
   const existing = await query(
-    `SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1`,
+    `SELECT id, role, deletion_scheduled_at FROM users WHERE LOWER(email) = $1 LIMIT 1`,
     [payload.email]
   );
 
   if (existing.rowCount > 0) {
-    throw new AppError('Email ini sudah terdaftar. Silakan masuk atau gunakan email lain.', 409, [
-      { field: 'email', message: 'Email sudah terdaftar' },
-    ]);
+    const existingUser = existing.rows[0];
+    if (existingUser.role === 'customer' && isDeletionExpired(existingUser)) {
+      await deleteExpiredCustomerAccount(query, existingUser.id);
+    } else if (existingUser.role === 'customer' && isWithinDeletionGrace(existingUser)) {
+      throw new AppError(
+        'Email ini sedang dalam masa tunggu penghapusan 30 hari. Silakan masuk (login) untuk membatalkan penghapusan dan mengaktifkan kembali akun Anda.',
+        409,
+        [{ field: 'email', message: 'Akun dalam masa tunggu penghapusan' }]
+      );
+    } else {
+      throw new AppError('Email ini sudah terdaftar. Silakan masuk atau gunakan email lain.', 409, [
+        { field: 'email', message: 'Email sudah terdaftar' },
+      ]);
+    }
   }
 
   const passwordHash = await bcrypt.hash(payload.password, 10);
@@ -91,7 +119,8 @@ export async function registerCustomer(req, res) {
 }
 
 /**
- * Logika inti verifikasi login email + kata sandi pelanggan (dipisahkan agar mudah diuji unit).
+ * Logika inti verifikasi login email + kata sandi pelanggan.
+ * Jika akun sedang dalam masa tunggu hapus < 30 hari dan kredensial valid, penghapusan dibatalkan otomatis.
  */
 export async function authenticateCustomerPassword({ email, password }, deps = {}) {
   const dbQuery = deps.dbQuery || query;
@@ -114,8 +143,18 @@ export async function authenticateCustomerPassword({ email, password }, deps = {
     [normalizedEmail]
   );
 
-  const user = result.rows[0];
-  if (!user || !user.is_active) {
+  let user = result.rows[0];
+  if (!user) {
+    throw new AppError('Email atau kata sandi salah', 401);
+  }
+
+  if (user.role === 'customer' && isDeletionExpired(user)) {
+    await deleteExpiredCustomerAccount(dbQuery, user.id);
+    throw new AppError('Email atau kata sandi salah', 401);
+  }
+
+  const hasPendingDeletion = user.role === 'customer' && isWithinDeletionGrace(user);
+  if (!user.is_active && !hasPendingDeletion) {
     throw new AppError('Email atau kata sandi salah', 401);
   }
 
@@ -135,8 +174,26 @@ export async function authenticateCustomerPassword({ email, password }, deps = {
     throw new AppError('Akun ini bukan akun pelanggan. Silakan gunakan halaman login yang sesuai.', 403);
   }
 
+  let deletionCancelled = false;
+  if (hasPendingDeletion) {
+    const cancelRes = await dbQuery(
+      `UPDATE users
+       SET deletion_requested_at = NULL,
+           deletion_scheduled_at = NULL,
+           is_active = TRUE,
+           updated_at = NOW()
+       WHERE id = $1 AND role = 'customer'
+       RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
+      [user.id]
+    );
+    if (cancelRes.rows?.[0]) {
+      user = cancelRes.rows[0];
+    }
+    deletionCancelled = true;
+  }
+
   const token = signCustomerToken(user);
-  return { token, user: serializeCustomer(user) };
+  return { token, user: serializeCustomer(user), deletion_cancelled: deletionCancelled };
 }
 
 /**
@@ -151,7 +208,9 @@ export async function loginCustomer(req, res) {
 
   res.status(200).json({
     status: 'ok',
-    message: 'Login berhasil',
+    message: data.deletion_cancelled
+      ? 'Selamat datang kembali! Pengajuan penghapusan akun Anda telah dibatalkan otomatis.'
+      : 'Login berhasil',
     data,
   });
 }
@@ -160,6 +219,7 @@ export async function loginCustomer(req, res) {
  * Logika inti Masuk / Daftar dengan Akun Google sesuai mode:
  * - mode='login': hanya mengizinkan akun customer yang sudah terdaftar; jika belum terdaftar kembalikan 404 GOOGLE_ACCOUNT_NOT_REGISTERED.
  * - mode='register': membuat akun baru jika belum terdaftar (201) atau langsung masuk jika sudah terdaftar (200).
+ * - Jika masih dalam masa tunggu hapus (<30 hari), langsung membatalkan penghapusan akun otomatis.
  */
 export async function processGoogleAuth({ credential, mode }, deps = {}) {
   const verifyToken = deps.verifyToken || verifyGoogleIdToken;
@@ -178,8 +238,15 @@ export async function processGoogleAuth({ credential, mode }, deps = {}) {
 
   let user = existingRes.rows[0];
 
+  if (user && user.role === 'customer' && isDeletionExpired(user)) {
+    await deleteExpiredCustomerAccount(dbQuery, user.id);
+    user = null;
+  }
+
   if (user) {
-    if (!user.is_active) {
+    const hasPendingDeletion = user.role === 'customer' && isWithinDeletionGrace(user);
+
+    if (!user.is_active && !hasPendingDeletion) {
       throw new AppError('Akun Anda sedang tidak aktif. Silakan hubungi admin toko.', 401);
     }
     if (user.role !== 'customer') {
@@ -192,17 +259,20 @@ export async function processGoogleAuth({ credential, mode }, deps = {}) {
     const needsLinkOrAvatarUpdate =
       !user.google_sub || (googleProfile.avatarUrl && user.avatar_url !== googleProfile.avatarUrl);
 
-    if (needsLinkOrAvatarUpdate) {
+    if (hasPendingDeletion || needsLinkOrAvatarUpdate) {
       const updatedRes = await dbQuery(
         `UPDATE users
-         SET google_sub = COALESCE(google_sub, $1),
+         SET deletion_requested_at = NULL,
+             deletion_scheduled_at = NULL,
+             is_active = TRUE,
+             google_sub = COALESCE(google_sub, $1),
              avatar_url = COALESCE($2, avatar_url),
              updated_at = NOW()
          WHERE id = $3
          RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
         [googleProfile.googleSub, googleProfile.avatarUrl, user.id]
       );
-      if (updatedRes.rows[0]) {
+      if (updatedRes.rows?.[0]) {
         user = updatedRes.rows[0];
       }
     }
@@ -212,14 +282,16 @@ export async function processGoogleAuth({ credential, mode }, deps = {}) {
       httpStatus: 200,
       payload: {
         status: 'ok',
-        message:
-          normalizedMode === 'register'
-            ? 'Akun Google Anda sudah terdaftar. Anda langsung masuk ke akun Gerai Muslim.'
-            : 'Login dengan Google berhasil.',
+        message: hasPendingDeletion
+          ? 'Selamat datang kembali! Pengajuan penghapusan akun Anda telah dibatalkan otomatis.'
+          : normalizedMode === 'register'
+          ? 'Akun Google Anda sudah terdaftar. Anda langsung masuk ke akun Gerai Muslim.'
+          : 'Login dengan Google berhasil.',
         data: {
           token,
           user: serializeCustomer(user),
           is_new_user: false,
+          deletion_cancelled: hasPendingDeletion,
         },
       },
     };
@@ -261,6 +333,7 @@ export async function processGoogleAuth({ credential, mode }, deps = {}) {
         token,
         user: serializeCustomer(createdUser),
         is_new_user: true,
+        deletion_cancelled: false,
       },
     },
   };
@@ -280,6 +353,102 @@ export async function authenticateCustomerWithGoogle(req, res) {
 }
 
 /**
+ * Logika inti pengajuan hapus akun pelanggan dengan masa tunggu 30 hari.
+ */
+export async function processAccountDeletionRequest(
+  { userId, password, confirmationText },
+  deps = {}
+) {
+  const dbQuery = deps.dbQuery || query;
+  const normalizedConfirm = String(confirmationText || '').trim().toUpperCase();
+
+  if (normalizedConfirm !== 'HAPUS') {
+    throw new AppError('Ketik kata HAPUS untuk mengonfirmasi penghapusan akun.', 400, [
+      { field: 'confirmation_text', message: 'Ketik HAPUS untuk konfirmasi' },
+    ]);
+  }
+
+  const userRes = await dbQuery(
+    `SELECT id, name, email, role, is_active, password_hash, auth_provider, deletion_scheduled_at
+     FROM users
+     WHERE id = $1 AND role = 'customer'
+     LIMIT 1`,
+    [userId]
+  );
+
+  const user = userRes.rows[0];
+  if (!user || !user.is_active || user.deletion_scheduled_at) {
+    throw new AppError('Akun pelanggan tidak ditemukan atau sedang tidak aktif.', 401);
+  }
+
+  if (user.password_hash) {
+    const rawPassword = typeof password === 'string' ? password : '';
+    if (!rawPassword) {
+      throw new AppError('Masukkan kata sandi Anda untuk mengonfirmasi penghapusan akun.', 400, [
+        { field: 'password', message: 'Kata sandi wajib diisi' },
+      ]);
+    }
+    const validPassword = await bcrypt.compare(rawPassword, user.password_hash);
+    if (!validPassword) {
+      throw new AppError('Kata sandi yang Anda masukkan salah.', 401, [
+        { field: 'password', message: 'Kata sandi salah' },
+      ]);
+    }
+  }
+
+  const activeOrderRes = await dbQuery(
+    `SELECT COUNT(*)::int AS active_count
+     FROM orders
+     WHERE user_id = $1 AND status IN ('Dibayar', 'Diproses', 'Dikirim')`,
+    [userId]
+  );
+
+  if (Number(activeOrderRes.rows[0]?.active_count || 0) > 0) {
+    throw new AppError(
+      'Anda masih memiliki pesanan yang sedang diproses atau dikirim. Selesaikan pesanan terlebih dahulu sebelum mengajukan hapus akun.',
+      409
+    );
+  }
+
+  const updateRes = await dbQuery(
+    `UPDATE users
+     SET deletion_requested_at = NOW(),
+         deletion_scheduled_at = NOW() + INTERVAL '30 days',
+         is_active = FALSE,
+         updated_at = NOW()
+     WHERE id = $1 AND role = 'customer'
+     RETURNING id, email, deletion_requested_at, deletion_scheduled_at`,
+    [userId]
+  );
+
+  const scheduled = updateRes.rows[0];
+  return {
+    grace_period_days: ACCOUNT_DELETION_GRACE_DAYS,
+    deletion_requested_at: scheduled?.deletion_requested_at || null,
+    deletion_scheduled_at: scheduled?.deletion_scheduled_at || null,
+  };
+}
+
+/**
+ * POST /api/auth/me/delete-request
+ * Mengajukan penghapusan akun pelanggan dengan masa tenggang 30 hari.
+ */
+export async function requestCustomerAccountDeletion(req, res) {
+  const data = await processAccountDeletionRequest({
+    userId: req.user.id,
+    password: req.body?.password,
+    confirmationText: req.body?.confirmation_text,
+  });
+
+  res.status(200).json({
+    status: 'ok',
+    message:
+      'Pengajuan penghapusan akun diterima. Akun Anda akan dihapus permanen dalam 30 hari, kecuali Anda masuk kembali sebelum batas waktu tersebut.',
+    data,
+  });
+}
+
+/**
  * GET /api/auth/me
  * Mengembalikan profil lengkap pelanggan yang sedang login.
  */
@@ -287,7 +456,7 @@ export async function getCustomerProfile(req, res) {
   const result = await query(
     `SELECT ${CUSTOMER_SELECT_COLUMNS}
      FROM users
-     WHERE id = $1 AND role = 'customer' AND is_active = TRUE
+     WHERE id = $1 AND role = 'customer' AND is_active = TRUE AND deletion_scheduled_at IS NULL
      LIMIT 1`,
     [req.user.id]
   );
@@ -317,7 +486,7 @@ export async function updateCustomerProfile(req, res) {
          default_city = $4,
          default_postal_code = $5,
          updated_at = NOW()
-     WHERE id = $6 AND role = 'customer' AND is_active = TRUE
+     WHERE id = $6 AND role = 'customer' AND is_active = TRUE AND deletion_scheduled_at IS NULL
      RETURNING ${CUSTOMER_SELECT_COLUMNS}`,
     [
       payload.name,
@@ -345,6 +514,16 @@ export async function updateCustomerProfile(req, res) {
  * Mengambil seluruh riwayat pesanan milik pelanggan yang sedang login beserta item-itemnya.
  */
 export async function getCustomerOrders(req, res) {
+  const userCheck = await query(
+    `SELECT id FROM users
+     WHERE id = $1 AND role = 'customer' AND is_active = TRUE AND deletion_scheduled_at IS NULL
+     LIMIT 1`,
+    [req.user.id]
+  );
+  if (userCheck.rowCount === 0) {
+    throw new AppError('Akun pelanggan tidak ditemukan atau tidak aktif', 401);
+  }
+
   const ordersRes = await query(
     `SELECT
        id, order_code, customer_name, customer_phone, city,
