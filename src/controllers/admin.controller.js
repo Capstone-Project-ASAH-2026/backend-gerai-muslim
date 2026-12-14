@@ -5,6 +5,7 @@ import {
   buildOrdersExcelBuffer,
   mapAnalyticsRow,
 } from '../services/orderExport.service.js';
+import { logAdminActivity } from '../services/activityLog.service.js';
 import { triggerRagProductSync } from '../services/ragProxy.service.js';
 import {
   AppError,
@@ -136,6 +137,11 @@ export async function createAdminProduct(req, res) {
     ]
   );
 
+  await logAdminActivity(req.user, 'product.create', 'product', result.rows[0].id, {
+    sku: result.rows[0].sku,
+    stock: result.rows[0].stock,
+  });
+
   void triggerRagProductSync();
 
   res.status(201).json({
@@ -186,6 +192,14 @@ export async function updateAdminProduct(req, res) {
     values
   );
 
+  if (data.stock !== undefined && data.stock !== current.stock) {
+    await logAdminActivity(req.user, 'product.stock_change', 'product', id, {
+      sku: current.sku,
+      from: current.stock,
+      to: data.stock,
+    });
+  }
+
   void triggerRagProductSync();
 
   res.status(200).json({
@@ -201,6 +215,8 @@ export async function deleteAdminProduct(req, res) {
 
   const deletedRes = await query('DELETE FROM products WHERE id = $1 RETURNING id, name', [id]);
   if (deletedRes.rowCount === 0) throw new AppError('Produk tidak ditemukan', 404);
+
+  await logAdminActivity(req.user, 'product.delete', 'product', id, { name: deletedRes.rows[0].name });
 
   res.status(200).json({
     status: 'ok',
@@ -365,11 +381,16 @@ export async function listAdminOrders(req, res) {
     conditions.push(`(o.order_code ILIKE $${params.length} OR o.customer_name ILIKE $${params.length} OR o.customer_phone ILIKE $${params.length})`);
   }
 
+  if (req.query.has_preorder === 'true') {
+    conditions.push('EXISTS (SELECT 1 FROM order_items po WHERE po.order_id = o.id AND po.is_preorder_snapshot = TRUE)');
+  }
+
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const result = await query(
     `SELECT
        o.*,
-       COUNT(oi.id)::int AS item_count
+       COUNT(oi.id)::int AS item_count,
+       COUNT(oi.id) FILTER (WHERE oi.is_preorder_snapshot = TRUE)::int AS preorder_item_count
      FROM orders o
      LEFT JOIN order_items oi ON oi.order_id = o.id
      ${whereClause}
@@ -437,6 +458,14 @@ export async function updateAdminOrderStatus(req, res) {
      RETURNING *`,
     [status, nextTracking, req.user.id, paidAt, shippedAt, completedAt, id]
   );
+
+  if (status !== current.status) {
+    await logAdminActivity(req.user, 'order.status_change', 'order', id, {
+      order_code: current.order_code,
+      from: current.status,
+      to: status,
+    });
+  }
 
   res.status(200).json({
     status: 'ok',

@@ -191,7 +191,9 @@ export async function getProducts(req, res) {
       p.description,
       p.image_url,
       p.is_featured,
-      p.created_at
+      p.created_at,
+      (SELECT ROUND(AVG(rv.rating)::numeric, 1)::float FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS avg_rating,
+      (SELECT COUNT(*)::int FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS review_count
     FROM products p
     LEFT JOIN categories c ON c.id = p.category_id
     ${whereClause}
@@ -245,7 +247,9 @@ export async function getProductBySlug(req, res) {
        p.description,
        p.image_url,
        p.is_featured,
-       p.created_at
+       p.created_at,
+       (SELECT ROUND(AVG(rv.rating)::numeric, 1)::float FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS avg_rating,
+       (SELECT COUNT(*)::int FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS review_count
      FROM products p
      LEFT JOIN categories c ON c.id = p.category_id
      WHERE p.slug = $1 AND p.is_active = TRUE
@@ -271,18 +275,31 @@ export async function getProductBySlug(req, res) {
        COALESCE(p.discount_price, p.price) AS effective_price,
        p.stock,
        p.is_preorder,
-       p.image_url
+       p.image_url,
+       (SELECT ROUND(AVG(rv.rating)::numeric, 1)::float FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS avg_rating,
+       (SELECT COUNT(*)::int FROM reviews rv WHERE rv.product_id = p.id AND rv.is_hidden = FALSE) AS review_count
      FROM products p
-     WHERE p.is_active = TRUE AND p.id <> $1 AND p.category_id = $2
-     ORDER BY p.is_featured DESC, p.created_at DESC
+     WHERE p.is_active = TRUE AND p.id <> $1
+       AND (p.category_id = $2 OR p.age_range = $3)
+     ORDER BY
+       (p.category_id IS NOT DISTINCT FROM $2 AND p.age_range = $3) DESC,
+       (p.age_range = $3) DESC,
+       p.is_featured DESC,
+       p.created_at DESC
      LIMIT 4`,
-    [product.id, product.category_id]
+    [product.id, product.category_id, product.age_range]
+  );
+
+  const imagesRes = await query(
+    'SELECT id, image_url FROM product_images WHERE product_id = $1 ORDER BY sort_order ASC, id ASC',
+    [product.id]
   );
 
   res.status(200).json({
     status: 'ok',
     data: {
       ...product,
+      images: imagesRes.rows,
       related_products: relatedRes.rows,
     },
   });

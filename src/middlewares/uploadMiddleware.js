@@ -43,3 +43,30 @@ function createImageUploader(subfolder) {
 
 export const uploadProductImage = createImageUploader('products').single('image');
 export const uploadBannerImage = createImageUploader('banners').single('image');
+
+const SPREADSHEET_EXTENSIONS = new Set(['.xlsx', '.csv']);
+const MAX_SPREADSHEET_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB
+
+/**
+ * Unggah berkas Excel/CSV ke memori (tidak disimpan ke disk) untuk impor stok massal.
+ */
+export const uploadSpreadsheet = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_SPREADSHEET_SIZE_BYTES },
+  fileFilter(_req, file, cb) {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (!SPREADSHEET_EXTENSIONS.has(ext)) {
+      return cb(
+        new AppError('Format berkas harus .xlsx atau .csv', 400, [
+          { field: 'file', message: 'Gunakan berkas Excel (.xlsx) atau CSV (.csv)' },
+        ])
+      );
+    }
+    return cb(null, true);
+  },
+}).single('file');
+
+/**
+ * Unggah beberapa foto galeri produk sekaligus (maksimal 4 berkas per permintaan).
+ */
+export const uploadProductGallery = createImageUploader('products').array('images', 4);

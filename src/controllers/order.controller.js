@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { getClient, query } from '../config/db.js';
 import { env } from '../config/env.js';
 import { createSnapTransaction, isMidtransConfigured } from '../services/midtrans.service.js';
-import { AppError, validateOrderPayload } from '../utils/validators.js';
+import { assertVoucherUsable } from '../services/voucher.service.js';
+import { AppError, phonesMatch, validateOrderPayload } from '../utils/validators.js';
 
 function generateOrderCode() {
   const now = new Date();
@@ -83,8 +84,21 @@ export async function createOrder(req, res) {
       throw new AppError('Sebagian produk pada keranjang tidak memenuhi ketentuan stok', 400, stockErrors);
     }
 
+    // Voucher promo: divalidasi ulang di backend (aktif, masa berlaku, kuota, minimal belanja)
+    let voucherCode = null;
+    let discountAmount = 0;
+    if (payload.voucher_code) {
+      const voucherRes = await client.query('SELECT * FROM vouchers WHERE code = $1 FOR UPDATE', [payload.voucher_code]);
+      const evaluation = assertVoucherUsable(voucherRes.rows[0], subtotalAmount);
+      voucherCode = voucherRes.rows[0].code;
+      discountAmount = evaluation.discount;
+      await client.query('UPDATE vouchers SET used_count = used_count + 1, updated_at = NOW() WHERE id = $1', [
+        voucherRes.rows[0].id,
+      ]);
+    }
+
     const shippingAmount = 0;
-    const totalAmount = subtotalAmount + shippingAmount;
+    const totalAmount = subtotalAmount - discountAmount + shippingAmount;
     const orderCode = generateOrderCode();
     const customerUserId = req.user?.role === 'customer' ? req.user.id : null;
 
@@ -92,12 +106,14 @@ export async function createOrder(req, res) {
       `INSERT INTO orders (
          order_code, user_id, customer_name, customer_phone, customer_email,
          shipping_address, city, postal_code, subtotal_amount,
-         shipping_amount, total_amount, status, payment_status, notes
+         shipping_amount, total_amount, status, payment_status, notes,
+         voucher_code, discount_amount
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Menunggu pembayaran', 'pending', $12)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'Menunggu pembayaran', 'pending', $12, $13, $14)
        RETURNING id, order_code, user_id, customer_name, customer_phone, customer_email,
                  shipping_address, city, postal_code, subtotal_amount, shipping_amount,
-                 total_amount, status, payment_status, tracking_number, notes, created_at`,
+                 total_amount, status, payment_status, tracking_number, notes,
+                 voucher_code, discount_amount, created_at`,
       [
         orderCode,
         customerUserId,
@@ -111,6 +127,8 @@ export async function createOrder(req, res) {
         shippingAmount,
         totalAmount,
         payload.notes,
+        voucherCode,
+        discountAmount,
       ]
     );
 
@@ -197,7 +215,7 @@ export async function getOrderByCode(req, res) {
   const orderRes = await query(
     `SELECT
        id, order_code, customer_name, city, subtotal_amount, shipping_amount,
-       total_amount, status, payment_status, snap_token, snap_redirect_url,
+       voucher_code, discount_amount, total_amount, status, payment_status, snap_token, snap_redirect_url,
        tracking_number, notes, paid_at, shipped_at, completed_at, created_at
      FROM orders
      WHERE order_code = $1
@@ -228,4 +246,89 @@ export async function getOrderByCode(req, res) {
       items: itemsRes.rows,
     },
   });
+}
+
+/**
+ * POST /api/orders/:orderCode/cancel
+ * Batal order mandiri selama status masih Menunggu pembayaran. Pemilik akun cukup login;
+ * pembeli tamu memverifikasi dengan nomor HP pemesan. Kuota voucher yang terpakai dikembalikan.
+ * Catatan: stok baru dikurangi saat pembayaran terkonfirmasi, jadi pesanan yang belum dibayar
+ * tidak pernah menahan stok dan stok tetap utuh setelah pembatalan.
+ */
+export async function cancelOrder(req, res) {
+  const orderCode = typeof req.params.orderCode === 'string' ? req.params.orderCode.trim() : '';
+  if (!orderCode) {
+    throw new AppError('Kode pesanan wajib diisi', 400);
+  }
+
+  const client = await getClient();
+  let cancelled = null;
+
+  try {
+    await client.query('BEGIN');
+
+    const orderRes = await client.query(
+      `SELECT id, order_code, user_id, customer_phone, status, payment_status, voucher_code
+       FROM orders
+       WHERE order_code = $1
+       FOR UPDATE`,
+      [orderCode]
+    );
+
+    if (orderRes.rowCount === 0) {
+      throw new AppError('Pesanan tidak ditemukan', 404);
+    }
+    const order = orderRes.rows[0];
+
+    const isOwner = req.user?.role === 'customer' && order.user_id !== null && order.user_id === req.user.id;
+    if (!isOwner) {
+      const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      if (!phone) {
+        throw new AppError('Masukkan nomor HP pemesan untuk membatalkan pesanan ini', 403, [
+          { field: 'phone', message: 'Nomor HP pemesan wajib diisi' },
+        ]);
+      }
+      if (!phonesMatch(phone, order.customer_phone)) {
+        throw new AppError('Nomor HP tidak cocok dengan data pesanan', 403, [
+          { field: 'phone', message: 'Nomor HP tidak cocok dengan pesanan ini' },
+        ]);
+      }
+    }
+
+    if (order.status !== 'Menunggu pembayaran' || order.payment_status !== 'pending') {
+      throw new AppError(
+        `Pesanan tidak dapat dibatalkan karena berstatus "${order.status}". Hubungi admin bila memerlukan bantuan.`,
+        409
+      );
+    }
+
+    const updateRes = await client.query(
+      `UPDATE orders
+       SET status = 'Dibatalkan', payment_status = 'cancelled', cancelled_at = NOW(), updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, order_code, status, payment_status, cancelled_at`,
+      [order.id]
+    );
+    cancelled = updateRes.rows[0];
+
+    if (order.voucher_code) {
+      await client.query(
+        'UPDATE vouchers SET used_count = GREATEST(used_count - 1, 0), updated_at = NOW() WHERE code = $1',
+        [order.voucher_code]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Abaikan jika rollback sudah dijalankan
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  res.status(200).json({ status: 'ok', message: 'Pesanan berhasil dibatalkan', data: cancelled });
 }

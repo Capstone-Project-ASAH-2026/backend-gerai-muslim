@@ -17,4 +17,8 @@ export const env = {
   ragTimeoutMs: Math.max(2000, Number(process.env.RAG_TIMEOUT_MS) || 15000),
   streamlitDashboardUrl: (process.env.STREAMLIT_DASHBOARD_URL || '').trim(),
   googleClientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+  // AI-Service untuk Asisten Draft Caption Promosi (NF-AD-06). Bila kosong, memakai RAG_API_URL.
+  aiServiceUrl: (process.env.AI_SERVICE_URL || process.env.RAG_API_URL || '').trim().replace(/\/+$/, ''),
+  aiServiceCaptionPath: `/${(process.env.AI_SERVICE_CAPTION_PATH || 'caption').trim().replace(/^\/+/, '')}`,
+  aiServiceTimeoutMs: Math.max(2000, Number(process.env.AI_SERVICE_TIMEOUT_MS) || 20000),
 };

@@ -119,6 +119,7 @@ export async function processPaymentNotification(payload = {}) {
     // Idempotensi: jangan turunkan status atau kurangi stok dua kali bila sudah dibayar/diproses/dikirim/selesai
     const alreadyPaidOrAdvanced =
       order.payment_status === 'paid' ||
+      order.status === 'Dibatalkan' || // batal mandiri: notifikasi terlambat tidak boleh menghidupkan pesanan lagi
       ['Dibayar', 'Diproses', 'Dikirim', 'Selesai'].includes(order.status);
 
     let updatedOrder = order;

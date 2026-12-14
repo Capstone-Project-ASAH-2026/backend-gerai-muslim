@@ -6,6 +6,11 @@ export const AGE_RANGES = [
   'Parenting & Umum',
 ];
 
+export const VOUCHER_CODE_PATTERN = /^[A-Z0-9_-]{3,40}$/;
+
+export const PARTNER_TYPES = ['Sekolah Islam / TK / PAUD / TPA', 'Reseller / Marketer', 'Lainnya'];
+export const PARTNER_STATUSES = ['Baru', 'Dihubungi', 'Disetujui', 'Ditolak'];
+
 export const ORDER_STATUSES = [
   'Menunggu pembayaran',
   'Dibayar',
@@ -261,6 +266,11 @@ export function validateOrderPayload(body = {}) {
     typeof body.postal_code === 'string' && body.postal_code.trim() ? body.postal_code.trim() : null;
   const notes = typeof body.notes === 'string' && body.notes.trim() ? body.notes.trim() : null;
 
+  const voucherCode = typeof body.voucher_code === 'string' ? body.voucher_code.trim().toUpperCase() : '';
+  if (voucherCode && !VOUCHER_CODE_PATTERN.test(voucherCode)) {
+    errors.push({ field: 'voucher_code', message: 'Format kode voucher tidak valid' });
+  }
+
   const normalizedItems = [];
   if (!Array.isArray(body.items) || body.items.length === 0) {
     errors.push({ field: 'items', message: 'Keranjang belanja tidak boleh kosong' });
@@ -294,6 +304,7 @@ export function validateOrderPayload(body = {}) {
     city,
     postal_code: postalCode,
     notes,
+    voucher_code: voucherCode || null,
     items: normalizedItems,
   };
 }
@@ -411,4 +422,319 @@ export function validateCustomerProfilePayload(body = {}) {
     default_city: defaultCity,
     default_postal_code: defaultPostalCode,
   };
+}
+
+/**
+ * Mengubah input tanggal (YYYY-MM-DD atau ISO) menjadi Date. Tanggal polos dibaca sebagai
+ * awal hari (atau akhir hari) zona waktu WIB agar sesuai dengan kalender admin.
+ */
+export function parseVoucherDate(value, { endOfDay = false } = {}) {
+  if (value === undefined || value === null || value === '') return null;
+  const raw = String(value).trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+    ? new Date(`${raw}T${endOfDay ? '23:59:59' : '00:00:00'}+07:00`)
+    : new Date(raw);
+  return Number.isNaN(date.getTime()) ? undefined : date;
+}
+
+/**
+ * Validasi payload voucher admin (persen/nominal, min. belanja, kuota, tanggal aktif).
+ */
+export function validateVoucherPayload(body = {}, { partial = false } = {}) {
+  const errors = [];
+  const data = {};
+
+  if (!partial) {
+    const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+    if (!VOUCHER_CODE_PATTERN.test(code)) {
+      errors.push({
+        field: 'code',
+        message: 'Kode voucher 3-40 karakter: huruf kapital, angka, tanda hubung (-) atau garis bawah (_)',
+      });
+    } else {
+      data.code = code;
+    }
+  }
+
+  if (body.description !== undefined) {
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    if (description.length > 200) {
+      errors.push({ field: 'description', message: 'Deskripsi voucher maksimal 200 karakter' });
+    } else {
+      data.description = description || null;
+    }
+  }
+
+  const needType = !partial || body.discount_type !== undefined;
+  if (needType) {
+    const type = typeof body.discount_type === 'string' ? body.discount_type.trim() : '';
+    if (type !== 'percent' && type !== 'nominal') {
+      errors.push({ field: 'discount_type', message: 'Jenis potongan harus persen atau nominal' });
+    } else {
+      data.discount_type = type;
+    }
+  }
+
+  if (!partial || body.discount_value !== undefined) {
+    const value = parseStrictInteger(body.discount_value);
+    if (value === null || value <= 0) {
+      errors.push({ field: 'discount_value', message: 'Nilai potongan harus berupa angka lebih dari 0' });
+    } else {
+      data.discount_value = value;
+    }
+  }
+
+  if (data.discount_type === 'percent' && data.discount_value !== undefined && data.discount_value > 100) {
+    errors.push({ field: 'discount_value', message: 'Potongan persen maksimal 100' });
+  }
+
+  if (!partial || body.min_purchase !== undefined) {
+    const raw = body.min_purchase === undefined || body.min_purchase === '' ? 0 : body.min_purchase;
+    const minPurchase = parseStrictInteger(raw);
+    if (minPurchase === null || minPurchase < 0) {
+      errors.push({ field: 'min_purchase', message: 'Minimal belanja harus berupa angka 0 atau lebih' });
+    } else {
+      data.min_purchase = minPurchase;
+    }
+  }
+
+  if (body.quota !== undefined) {
+    if (body.quota === '' || body.quota === null) {
+      data.quota = null;
+    } else {
+      const quota = parseStrictInteger(body.quota);
+      if (quota === null || quota <= 0) {
+        errors.push({ field: 'quota', message: 'Kuota harus berupa angka lebih dari 0 (kosongkan jika tanpa batas)' });
+      } else {
+        data.quota = quota;
+      }
+    }
+  }
+
+  if (body.starts_at !== undefined) {
+    const startsAt = parseVoucherDate(body.starts_at);
+    if (startsAt === undefined) {
+      errors.push({ field: 'starts_at', message: 'Tanggal mulai tidak valid' });
+    } else {
+      data.starts_at = startsAt;
+    }
+  }
+
+  if (body.ends_at !== undefined) {
+    const endsAt = parseVoucherDate(body.ends_at, { endOfDay: true });
+    if (endsAt === undefined) {
+      errors.push({ field: 'ends_at', message: 'Tanggal berakhir tidak valid' });
+    } else {
+      data.ends_at = endsAt;
+    }
+  }
+
+  if (data.starts_at && data.ends_at && data.ends_at <= data.starts_at) {
+    errors.push({ field: 'ends_at', message: 'Tanggal berakhir harus setelah tanggal mulai' });
+  }
+
+  if (!partial || body.is_active !== undefined) {
+    data.is_active = parseBoolean(body.is_active, true);
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data voucher tidak valid', 400, errors);
+  }
+
+  return data;
+}
+
+/**
+ * Validasi formulir pendaftaran mitra (sekolah / reseller) dari halaman /kemitraan.
+ */
+export function validatePartnerPayload(body = {}) {
+  const errors = [];
+
+  const contactName = typeof body.contact_name === 'string' ? body.contact_name.trim() : '';
+  if (contactName.length < 2) {
+    errors.push({ field: 'contact_name', message: 'Nama kontak wajib diisi minimal 2 karakter' });
+  } else if (contactName.length > 120) {
+    errors.push({ field: 'contact_name', message: 'Nama kontak maksimal 120 karakter' });
+  }
+
+  const organizationName = typeof body.organization_name === 'string' ? body.organization_name.trim() : '';
+  if (organizationName.length < 2) {
+    errors.push({ field: 'organization_name', message: 'Nama sekolah / usaha wajib diisi' });
+  } else if (organizationName.length > 160) {
+    errors.push({ field: 'organization_name', message: 'Nama sekolah / usaha maksimal 160 karakter' });
+  }
+
+  const partnerType = typeof body.partner_type === 'string' ? body.partner_type.trim() : '';
+  if (!PARTNER_TYPES.includes(partnerType)) {
+    errors.push({ field: 'partner_type', message: 'Pilih jenis kemitraan yang tersedia' });
+  }
+
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  if (!phone) {
+    errors.push({ field: 'phone', message: 'Nomor WhatsApp wajib diisi' });
+  } else if (!isValidPhone(phone)) {
+    errors.push({ field: 'phone', message: 'Nomor HP hanya boleh berisi angka yang valid (9-15 digit)' });
+  }
+
+  const email = typeof body.email === 'string' && body.email.trim() ? body.email.trim().toLowerCase() : null;
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.push({ field: 'email', message: 'Format email tidak valid' });
+  }
+
+  const city = typeof body.city === 'string' ? body.city.trim() : '';
+  if (!city) {
+    errors.push({ field: 'city', message: 'Kota/Kabupaten wajib diisi' });
+  } else if (city.length > 120) {
+    errors.push({ field: 'city', message: 'Kota/Kabupaten maksimal 120 karakter' });
+  }
+
+  const message = typeof body.message === 'string' && body.message.trim() ? body.message.trim() : null;
+  if (message && message.length > 1000) {
+    errors.push({ field: 'message', message: 'Pesan maksimal 1000 karakter' });
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data pendaftaran mitra tidak valid', 400, errors);
+  }
+
+  return {
+    contact_name: contactName,
+    organization_name: organizationName,
+    partner_type: partnerType,
+    phone,
+    email,
+    city,
+    message,
+  };
+}
+
+/**
+ * Validasi titip kontak notifikasi stok kosong (minimal email atau No. WA).
+ */
+export function validateStockAlertPayload(body = {}) {
+  const errors = [];
+
+  const email = typeof body.email === 'string' && body.email.trim() ? body.email.trim().toLowerCase() : null;
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    errors.push({ field: 'email', message: 'Format email tidak valid' });
+  }
+
+  const phone = typeof body.phone === 'string' && body.phone.trim() ? body.phone.trim() : null;
+  if (phone && !isValidPhone(phone)) {
+    errors.push({ field: 'phone', message: 'Nomor HP hanya boleh berisi angka yang valid (9-15 digit)' });
+  }
+
+  if (errors.length === 0 && !email && !phone) {
+    errors.push({ field: 'contact', message: 'Isi email atau nomor WhatsApp agar kami bisa mengabari Anda' });
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data pengingat stok tidak valid', 400, errors);
+  }
+
+  return { email, phone };
+}
+
+/**
+ * Validasi ulasan pembeli: rating bulat 1-5 dan komentar opsional (maks. 1000 karakter).
+ */
+export function validateReviewPayload(body = {}) {
+  const errors = [];
+
+  const productId = parseStrictInteger(body.product_id);
+  if (productId === null || productId <= 0) {
+    errors.push({ field: 'product_id', message: 'Produk yang diulas tidak valid' });
+  }
+
+  const rating = parseStrictInteger(body.rating);
+  if (rating === null || rating < 1 || rating > 5) {
+    errors.push({ field: 'rating', message: 'Rating harus berupa angka 1 sampai 5' });
+  }
+
+  const comment = typeof body.comment === 'string' && body.comment.trim() ? body.comment.trim() : null;
+  if (comment && comment.length > 1000) {
+    errors.push({ field: 'comment', message: 'Ulasan maksimal 1000 karakter' });
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data ulasan tidak valid', 400, errors);
+  }
+
+  return { product_id: productId, rating, comment };
+}
+
+/**
+ * Membandingkan dua nomor HP Indonesia tanpa terpengaruh spasi/tanda hubung atau awalan 0 vs +62.
+ */
+export function phonesMatch(a, b) {
+  const normalize = (value) => {
+    const digits = String(value ?? '').replace(/\D/g, '');
+    if (digits.startsWith('62')) return `0${digits.slice(2)}`;
+    return digits;
+  };
+  const left = normalize(a);
+  const right = normalize(b);
+  return left.length >= 9 && left === right;
+}
+
+export const ADMIN_LEVELS = ['owner', 'staff'];
+export const CAPTION_CHANNELS = ['tiktok', 'whatsapp', 'web'];
+
+/**
+ * Rentang grafik dashboard: 7 atau 30 hari (default 7).
+ */
+export function parseChartRange(value) {
+  const days = parseStrictInteger(value);
+  return days === 30 ? 30 : 7;
+}
+
+/**
+ * Validasi akun staf pengemasan yang dibuat Pemilik Toko.
+ */
+export function validateStaffPayload(body = {}, { partial = false } = {}) {
+  const errors = [];
+  const data = {};
+
+  if (!partial || body.name !== undefined) {
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    if (name.length < 2) {
+      errors.push({ field: 'name', message: 'Nama staf wajib diisi minimal 2 karakter' });
+    } else if (name.length > 120) {
+      errors.push({ field: 'name', message: 'Nama staf maksimal 120 karakter' });
+    } else {
+      data.name = name;
+    }
+  }
+
+  if (!partial) {
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    if (!email) {
+      errors.push({ field: 'email', message: 'Email wajib diisi' });
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      errors.push({ field: 'email', message: 'Format email tidak valid' });
+    } else {
+      data.email = email;
+    }
+  }
+
+  if (!partial || (body.password !== undefined && body.password !== '')) {
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (password.length < 8) {
+      errors.push({ field: 'password', message: 'Kata sandi staf minimal 8 karakter' });
+    } else if (password.length > 72) {
+      errors.push({ field: 'password', message: 'Kata sandi maksimal 72 karakter' });
+    } else {
+      data.password = password;
+    }
+  }
+
+  if (body.is_active !== undefined) {
+    data.is_active = parseBoolean(body.is_active, true);
+  }
+
+  if (errors.length > 0) {
+    throw new AppError('Data akun staf tidak valid', 400, errors);
+  }
+
+  return data;
 }

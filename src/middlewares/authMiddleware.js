@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import { query } from '../config/db.js';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/validators.js';
 
@@ -30,12 +31,44 @@ export function requireAdmin(req, _res, next) {
       email: decoded.email,
       name: decoded.name,
       role: decoded.role,
+      level: decoded.level || 'owner',
     };
 
     return next();
   } catch {
     return next(new AppError('Token autentikasi tidak valid atau sudah kedaluwarsa.', 401));
   }
+}
+
+/**
+ * Memastikan akun admin/staf masih aktif dan memakai level terbaru dari database, sehingga
+ * penonaktifan staf atau perubahan hak akses berlaku seketika (tidak menunggu token kedaluwarsa).
+ */
+export async function ensureAdminActive(req, _res, next) {
+  try {
+    const result = await query(
+      "SELECT is_active, admin_level FROM users WHERE id = $1 AND role = 'admin' LIMIT 1",
+      [req.user.id]
+    );
+    const row = result.rows[0];
+    if (!row || !row.is_active) {
+      return next(new AppError('Akun admin tidak aktif. Hubungi Pemilik Toko.', 401));
+    }
+    req.user.level = row.admin_level || 'owner';
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * Membatasi endpoint tertentu hanya untuk Pemilik Toko (staf pengemasan tidak boleh mengakses).
+ */
+export function requireOwner(req, _res, next) {
+  if (req.user?.level !== 'owner') {
+    return next(new AppError('Fitur ini hanya tersedia untuk Pemilik Toko.', 403));
+  }
+  return next();
 }
 
 /**

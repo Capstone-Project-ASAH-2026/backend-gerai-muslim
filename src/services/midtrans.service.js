@@ -112,12 +112,25 @@ export async function createSnapTransaction({ order, items }) {
         country_code: 'IDN',
       },
     },
-    item_details: items.map((item) => ({
-      id: String(item.product_id),
-      price: Number(item.unit_price_snapshot),
-      quantity: Number(item.quantity),
-      name: String(item.product_name_snapshot).slice(0, 50),
-    })),
+    item_details: [
+      ...items.map((item) => ({
+        id: String(item.product_id),
+        price: Number(item.unit_price_snapshot),
+        quantity: Number(item.quantity),
+        name: String(item.product_name_snapshot).slice(0, 50),
+      })),
+      // Potongan voucher dikirim sebagai baris negatif agar total item_details = gross_amount
+      ...(Number(order.discount_amount) > 0
+        ? [
+            {
+              id: `VOUCHER-${order.voucher_code || 'PROMO'}`.slice(0, 50),
+              price: -Number(order.discount_amount),
+              quantity: 1,
+              name: `Voucher ${order.voucher_code || 'Promo'}`.slice(0, 50),
+            },
+          ]
+        : []),
+    ],
   };
 
   const response = await fetch(snapBaseUrl, {

@@ -21,7 +21,7 @@ export async function loginAdmin(req, res) {
   }
 
   const result = await query(
-    `SELECT id, name, email, password_hash, role, is_active
+    `SELECT id, name, email, password_hash, role, is_active, admin_level
      FROM users
      WHERE LOWER(email) = $1
      LIMIT 1`,
@@ -43,7 +43,7 @@ export async function loginAdmin(req, res) {
   }
 
   const token = jwt.sign(
-    { id: user.id, email: user.email, name: user.name, role: user.role },
+    { id: user.id, email: user.email, name: user.name, role: user.role, level: user.admin_level || 'owner' },
     env.jwtSecret,
     { expiresIn: env.jwtExpiresIn }
   );
@@ -58,6 +58,7 @@ export async function loginAdmin(req, res) {
         name: user.name,
         email: user.email,
         role: user.role,
+        admin_level: user.admin_level || 'owner',
       },
     },
   });
@@ -69,7 +70,7 @@ export async function loginAdmin(req, res) {
  */
 export async function getCurrentAdmin(req, res) {
   const result = await query(
-    `SELECT id, name, email, role, is_active, created_at
+    `SELECT id, name, email, role, admin_level, is_active, created_at
      FROM users
      WHERE id = $1 AND is_active = TRUE
      LIMIT 1`,
